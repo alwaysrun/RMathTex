@@ -3,6 +3,7 @@
 RMathTex is a Windows-only LaTeX equation editor written in Rust. You type LaTeX source in the editor at the bottom of the window, the preview pane above it re-renders the formula as live vector graphics, and one click copies the result into Word, PowerPoint or WPS as an editable equation — or exports it as SVG, PNG, DOCX or a Markdown snippet.
 
 The application is a single native binary with no WebView, no bundled LaTeX distribution, no external processes and no network access. The user interface is in Chinese.
+
 <img width="722" height="504" alt="RMathTex-gui" src="https://github.com/user-attachments/assets/05c36628-0e56-4b9a-bb1b-410b4cde29f6" />
 
 
