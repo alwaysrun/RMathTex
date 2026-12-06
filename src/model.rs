@@ -7,6 +7,8 @@
 use std::hash::{Hash, Hasher};
 use std::ops::RangeInclusive;
 
+use crate::document::{self, Document};
+
 // ----------------------------------------------------------------- constants
 
 /// Debounce delay before the preview is re-rendered (milliseconds).
@@ -124,6 +126,21 @@ pub const MSG_EXTENDED: &str =
     "多行公式的剪贴板主路径不可用，已改用 OMML；如需完整结构建议导出 .docx";
 /// Delimiter was not a balanced pair; the raw text is rendered as-is.
 pub const MSG_DELIMITER_WARN: &str = "未识别到成对定界符，已按原文渲染";
+/// A LaTeX source wrapped only some fragments in `$…$`; the delimiters were removed.
+pub const MSG_DELIMITER_STRIPPED: &str = "已移除多余的公式定界符，按 LaTeX 渲染";
+/// A formula was missing one side of its delimiter; the orphan was removed.
+pub const MSG_DANGLING_STRIPPED: &str = "已忽略不成对的定界符，按 LaTeX 渲染";
+/// Document mode detected; `{count}` = number of formulas.
+pub const MSG_DOC_READY: &str = "文档模式：正文与 {count} 个公式混排，可复制到 Word 或导出 DOCX";
+/// `{formats}` = clipboard formats that were actually written.
+pub const MSG_DOC_COPY_OK: &str = "已写入 {formats}（正文 + 可编辑公式），可在 Word 中粘贴";
+/// Document mode Markdown copy.
+pub const MSG_DOC_MD_COPY_OK: &str = "已复制 Markdown 原文到剪贴板";
+/// `{path}` = destination of the raw Markdown document.
+pub const MSG_DOC_MD_EXPORT_OK: &str = "已导出 Markdown 原文：{path}";
+/// Document mode cannot rasterize system-font prose yet.
+pub const MSG_DOC_IMAGE_UNSUPPORTED: &str =
+    "文档模式不支持 SVG/PNG 导出，请复制到 Word 或导出 DOCX/Markdown";
 /// Clipboard holds neither OMML nor a LaTeX-looking plain text.
 pub const MSG_NO_FORMULA: &str = "剪贴板中没有可识别的公式，请在 Word 中复制公式对象";
 /// Unsupported construct report; `{commands}` is filled by the app.
@@ -174,6 +191,8 @@ pub struct RenderKey {
     pub display: bool,
     /// `f32::to_bits` of `pixels_per_point`.
     pub ppp_bits: u32,
+    /// `f32::to_bits` of the wrapping width; `0` for the single-formula view.
+    pub wrap_bits: u32,
     /// Foreground colour derived from the current theme.
     pub color: [u8; 3],
 }
@@ -188,16 +207,40 @@ impl RenderKey {
         pixels_per_point: f32,
         color: [u8; 3],
     ) -> Self {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        body.hash(&mut hasher);
         Self {
-            src_hash: hasher.finish(),
+            src_hash: hash_body(body),
             font_size_pt,
             display,
             ppp_bits: pixels_per_point.to_bits(),
+            wrap_bits: 0,
             color,
         }
     }
+
+    /// Key of the Markdown document view, which also depends on the wrap width.
+    #[must_use]
+    pub fn document(
+        body: &str,
+        font_size_pt: i64,
+        pixels_per_point: f32,
+        color: [u8; 3],
+        wrap_width: f32,
+    ) -> Self {
+        Self {
+            src_hash: hash_body(body),
+            font_size_pt,
+            display: false,
+            ppp_bits: pixels_per_point.to_bits(),
+            wrap_bits: wrap_width.to_bits(),
+            color,
+        }
+    }
+}
+
+fn hash_body(body: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    body.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Cached preview result; immutable once produced.
@@ -329,6 +372,11 @@ pub struct NormalizedSource {
     pub delimiter: Delimiter,
     /// Delimiter warning text, surfaced by the app as E104.
     pub warning: Option<&'static str>,
+    /// Parsed Markdown document when the input mixes prose with formulas.
+    ///
+    /// `Some` switches every output chain to document mode; `body` then keeps
+    /// the trimmed source verbatim, because prose is not LaTeX.
+    pub document: Option<Document>,
 }
 
 /// Capability class of a formula.
@@ -488,8 +536,8 @@ impl AppError {
 /// Rejects oversized or too deeply nested sources before any parse happens.
 #[must_use]
 pub fn validate_source(body: &str) -> Option<AppError> {
-    if body.len() > MAX_SOURCE_BYTES {
-        return Some(AppError::new("E101", MSG_TOO_LARGE));
+    if let Some(error) = validate_size(body) {
+        return Some(error);
     }
     let mut depth = 0usize;
     for character in body.chars() {
@@ -507,7 +555,18 @@ pub fn validate_source(body: &str) -> Option<AppError> {
     None
 }
 
+/// Size-only check used by document mode, whose prose may contain braces that
+/// are not LaTeX grouping.
+#[must_use]
+pub fn validate_size(body: &str) -> Option<AppError> {
+    (body.len() > MAX_SOURCE_BYTES).then(|| AppError::new("E101", MSG_TOO_LARGE))
+}
+
 /// Strips at most one outermost delimiter pair; never rewrites the body.
+///
+/// When the input mixes prose with formulas, the result carries a parsed
+/// [`Document`] instead of a delimiter pair and every output chain switches to
+/// document mode.
 #[must_use]
 pub fn normalize_source(raw: &str) -> NormalizedSource {
     let trimmed = raw.trim();
@@ -518,27 +577,22 @@ pub fn normalize_source(raw: &str) -> NormalizedSource {
         return normalized(raw, body, Some(true), Delimiter::Fenced, None);
     }
     if let Some(body) = strip_pair(trimmed, "$$", "$$") {
-        if has_unescaped_dollar(body) {
-            return rejected(raw, trimmed);
+        if !has_unescaped_dollar(body) {
+            return normalized(
+                raw,
+                body.trim().to_owned(),
+                Some(true),
+                Delimiter::Display,
+                None,
+            );
         }
-        return normalized(
-            raw,
-            body.trim().to_owned(),
-            Some(true),
-            Delimiter::Display,
-            None,
-        );
     }
     if let Some(body) = strip_pair(trimmed, "$", "$") {
         let spaced = body.chars().next().is_some_and(char::is_whitespace)
             || body.chars().next_back().is_some_and(char::is_whitespace);
-        if spaced {
-            return normalized(raw, trimmed.to_owned(), None, Delimiter::None, None);
+        if !spaced && !has_unescaped_dollar(body) {
+            return normalized(raw, body.to_owned(), Some(false), Delimiter::Inline, None);
         }
-        if has_unescaped_dollar(body) {
-            return rejected(raw, trimmed);
-        }
-        return normalized(raw, body.to_owned(), Some(false), Delimiter::Inline, None);
     }
     // Macro delimiters are accepted on input but normalize to the dollar forms,
     // which are the only inline/display shapes the Markdown output supports.
@@ -548,10 +602,111 @@ pub fn normalize_source(raw: &str) -> NormalizedSource {
     if let Some(body) = strip_pair(trimmed, "\\[", "\\]") {
         return normalized(raw, body.to_owned(), Some(true), Delimiter::Display, None);
     }
+    if let Some(document) = document::parse(trimmed) {
+        if document.prose_is_plain() {
+            return document_source(raw, trimmed, document);
+        }
+        // The outside text is LaTeX, so this is one formula whose fragments
+        // happen to be wrapped in math delimiters.
+        if let Some(body) = document::strip_delimiters(trimmed) {
+            return normalized(
+                raw,
+                body,
+                None,
+                Delimiter::None,
+                Some(MSG_DELIMITER_STRIPPED),
+            );
+        }
+    }
+    if let Some((body, style_hint, delimiter)) = strip_dangling_delimiter(trimmed) {
+        return normalized(
+            raw,
+            body,
+            style_hint,
+            delimiter,
+            Some(MSG_DANGLING_STRIPPED),
+        );
+    }
     if is_single_sided(trimmed) {
         return rejected(raw, trimmed);
     }
     normalized(raw, trimmed.to_owned(), None, Delimiter::None, None)
+}
+
+/// Removes one orphan opening or closing delimiter from a formula.
+///
+/// Users often type a complete formula but forget the closing `$` or `\]`.
+/// The body is kept verbatim and the caller reports which pairing was assumed;
+/// nothing is stripped when the opposite delimiter still appears in the text.
+fn strip_dangling_delimiter(text: &str) -> Option<(String, Option<bool>, Delimiter)> {
+    const LEADING: [(&str, &str, bool, Delimiter); 4] = [
+        ("$$", "$$", true, Delimiter::Display),
+        ("\\[", "\\]", true, Delimiter::Display),
+        ("$", "$", false, Delimiter::Inline),
+        ("\\(", "\\)", false, Delimiter::Inline),
+    ];
+    for (opening, closing, display, delimiter) in LEADING {
+        let Some(rest) = text.strip_prefix(opening) else {
+            continue;
+        };
+        if opening == "$"
+            && rest
+                .chars()
+                .next()
+                .is_some_and(|character| character.is_ascii_digit())
+        {
+            continue;
+        }
+        if contains_unescaped(rest, closing) {
+            continue;
+        }
+        let body = rest.trim();
+        if !body.is_empty() {
+            return Some((body.to_owned(), Some(display), delimiter));
+        }
+    }
+    const TRAILING: [(&str, &str); 4] = [("$$", "$$"), ("\\]", "\\["), ("$", "$"), ("\\)", "\\(")];
+    for (closing, opening) in TRAILING {
+        let Some(rest) = text.strip_suffix(closing) else {
+            continue;
+        };
+        if closing == "$"
+            && rest
+                .chars()
+                .next_back()
+                .is_some_and(|character| character.is_ascii_digit())
+        {
+            continue;
+        }
+        if contains_unescaped(rest, opening) {
+            continue;
+        }
+        let body = rest.trim();
+        if !body.is_empty() {
+            return Some((body.to_owned(), None, Delimiter::None));
+        }
+    }
+    None
+}
+
+/// Whether `needle` appears without being escaped by a backslash.
+fn contains_unescaped(text: &str, needle: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if text[index..].starts_with(needle) {
+            return true;
+        }
+        if bytes[index] == b'\\' {
+            index += 1;
+            if let Some(escaped) = text[index..].chars().next() {
+                index += escaped.len_utf8();
+            }
+            continue;
+        }
+        index += 1;
+    }
+    false
 }
 
 /// Splits a normalized body at hard newlines, keeping blank rows.
@@ -623,6 +778,20 @@ fn normalized(
         style_hint,
         delimiter,
         warning,
+        document: None,
+    }
+}
+
+/// Stores the trimmed source verbatim: prose is not LaTeX, so `body` is only
+/// used for the cache hash, size checks and the raw Markdown output.
+fn document_source(raw: &str, body: &str, document: Document) -> NormalizedSource {
+    NormalizedSource {
+        raw: raw.to_owned(),
+        body: body.to_owned(),
+        style_hint: None,
+        delimiter: Delimiter::None,
+        warning: None,
+        document: Some(document),
     }
 }
 

@@ -1,5 +1,6 @@
 //! Third-party text conversions plus the whitelist capability scan.
 
+use crate::document::{Document, Inline};
 use crate::model::{AppError, Coverage, CoverageLevel, MSG_UNSUPPORTED};
 
 /// Commands accepted by all three parsers (appendix A.2 Core set).
@@ -298,6 +299,42 @@ enum Class {
     Extended,
     Unsupported,
     Unlisted,
+}
+
+/// Converts a Markdown document into a mixed HTML fragment for Word.
+///
+/// Prose is escaped and stays text; every formula becomes an inline MathML
+/// island, which Word imports as a native editable equation. Unsupported
+/// constructs abort the whole copy through [`to_mathml`].
+pub fn document_to_html(document: &Document) -> Result<String, AppError> {
+    let mut html = String::from("<p>");
+    for (index, paragraph) in document.blocks.iter().enumerate() {
+        if index > 0 {
+            html.push_str("</p><p>");
+        }
+        for inline in paragraph {
+            match inline {
+                Inline::Text(text) => escape_html(text, &mut html),
+                Inline::Math { latex, display } => {
+                    html.push_str(&to_mathml(latex, *display)?);
+                }
+            }
+        }
+    }
+    html.push_str("</p>");
+    Ok(html)
+}
+
+fn escape_html(text: &str, output: &mut String) {
+    for character in text.chars() {
+        match character {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            '"' => output.push_str("&quot;"),
+            _ => output.push(character),
+        }
+    }
 }
 
 /// Converts a normalized body to Presentation MathML.

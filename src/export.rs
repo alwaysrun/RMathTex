@@ -12,7 +12,10 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::convert;
-use crate::model::{AppError, ExportStyle, ExportTarget, PngBackgroundChoice, DPI_MAX};
+use crate::document::{Document, Inline};
+use crate::model::{
+    AppError, ExportStyle, ExportTarget, PngBackgroundChoice, DPI_MAX, MSG_DOCX_OMML_FAILED,
+};
 
 /// `[Content_Types].xml` — one document part, no styles, no macros.
 const CONTENT_TYPES: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
@@ -72,6 +75,82 @@ pub fn docx(rows: &[Option<String>], display: bool) -> Result<Vec<u8>, AppError>
         ("_rels/.rels", ROOT_RELS.as_bytes()),
         ("word/document.xml", document.as_bytes()),
     ])
+}
+
+/// Packages a Markdown document as one paragraph per source paragraph.
+///
+/// Prose becomes text runs and formulas become inline `m:oMath` elements, so
+/// Word keeps both the text and the editable equations.
+pub fn docx_document(document: &Document) -> Result<Vec<u8>, AppError> {
+    let document = document_xml_mixed(document)?;
+    opc_zip(&[
+        ("[Content_Types].xml", CONTENT_TYPES.as_bytes()),
+        ("_rels/.rels", ROOT_RELS.as_bytes()),
+        ("word/document.xml", document.as_bytes()),
+    ])
+}
+
+/// Builds `word/document.xml` for a mixed prose/formula document.
+#[must_use]
+pub fn document_xml_mixed(document: &Document) -> Result<String, AppError> {
+    let mut body = String::new();
+    for paragraph in &document.blocks {
+        if paragraph.is_empty() {
+            body.push_str("<w:p/>");
+            continue;
+        }
+        let display_only =
+            paragraph.len() == 1 && matches!(paragraph[0], Inline::Math { display: true, .. });
+        if display_only {
+            let Inline::Math { latex, .. } = &paragraph[0] else {
+                continue;
+            };
+            let omml = to_omml(latex)?;
+            body.push_str("<w:p><m:oMathPara><m:oMath>");
+            body.push_str(convert::omml_inner(&omml));
+            body.push_str("</m:oMath></m:oMathPara></w:p>");
+            continue;
+        }
+        body.push_str("<w:p>");
+        for inline in paragraph {
+            match inline {
+                Inline::Text(text) => {
+                    body.push_str("<w:r><w:t xml:space=\"preserve\">");
+                    escape_xml(text, &mut body);
+                    body.push_str("</w:t></w:r>");
+                }
+                Inline::Math { latex, .. } => {
+                    let omml = to_omml(latex)?;
+                    body.push_str("<m:oMath>");
+                    body.push_str(convert::omml_inner(&omml));
+                    body.push_str("</m:oMath>");
+                }
+            }
+        }
+        body.push_str("</w:p>");
+    }
+    Ok(format!(
+        "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" \
+         xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\">\
+         <w:body>{body}<w:sectPr/></w:body></w:document>"
+    ))
+}
+
+fn to_omml(latex: &str) -> Result<String, AppError> {
+    convert::to_omml(latex).map_err(|error| AppError::caused("E602", MSG_DOCX_OMML_FAILED, error))
+}
+
+fn escape_xml(text: &str, output: &mut String) {
+    for character in text.chars() {
+        match character {
+            '&' => output.push_str("&amp;"),
+            '<' => output.push_str("&lt;"),
+            '>' => output.push_str("&gt;"),
+            '"' => output.push_str("&quot;"),
+            '\'' => output.push_str("&apos;"),
+            _ => output.push(character),
+        }
+    }
 }
 
 /// Asks for a destination path and writes atomically; `Ok(None)` means cancelled.

@@ -50,6 +50,24 @@ pub fn write_office(
     Ok(written)
 }
 
+/// Replaces the clipboard with a mixed document: HTML for Word plus the raw
+/// Markdown text as the plain fallback.
+pub fn write_document(fragment: &str, plain_text: &str) -> Result<Vec<&'static str>, AppError> {
+    let _clipboard = open()?;
+    raw::empty().map_err(|error| AppError::caused("E403", "剪贴板清空失败", error))?;
+    let mut written = Vec::new();
+    if let Ok(format) = format_code(CF_HTML_FORMAT_NAME) {
+        let html = cf_html(fragment);
+        if raw::set_without_clear(format.get(), &html).is_ok() {
+            written.push(CF_HTML_FORMAT_NAME);
+        }
+    }
+    raw::set_without_clear(CF_UNICODETEXT, &utf16le_with_nul(plain_text))
+        .map_err(|error| AppError::caused("E403", "纯文本写入失败", error))?;
+    written.push("CF_UNICODETEXT");
+    Ok(written)
+}
+
 /// Replaces the clipboard with plain text; used by "copy as Markdown".
 pub fn write_text(text: &str) -> Result<(), AppError> {
     let _clipboard = open()?;
@@ -114,7 +132,7 @@ fn read_unicode_text() -> Option<String> {
 /// Builds a CF_HTML payload with byte-accurate, zero-padded offsets.
 #[must_use]
 pub fn cf_html(fragment: &str) -> Vec<u8> {
-    const PRE_HTML: &str = "<html xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"><body><!--StartFragment-->";
+    const PRE_HTML: &str = "<html xmlns:m=\"http://schemas.openxmlformats.org/officeDocument/2006/math\"><head><meta charset=\"utf-8\"></head><body><!--StartFragment-->";
     const POST_HTML: &str = "<!--EndFragment--></body></html>";
     const FIELD_WIDTH: usize = 10;
     let header_len = "Version:0.9\r\n".len()

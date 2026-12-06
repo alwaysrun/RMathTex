@@ -8,6 +8,8 @@
 mod clipboard;
 #[path = "../src/convert.rs"]
 mod convert;
+#[path = "../src/document.rs"]
+mod document;
 #[path = "../src/export.rs"]
 mod export;
 #[path = "../src/linearmath.rs"]
@@ -245,4 +247,26 @@ fn omml_equation_array_reads_back() {
 fn header_field(text: &str, key: &str) -> usize {
     let start = text.find(key).expect("header field") + key.len();
     text[start..start + 10].parse().expect("numeric field")
+}
+
+#[test]
+fn document_html_keeps_prose_and_math_islands() {
+    let parsed = document::parse("且函数 $x^2$ 是单调函数").expect("document mode");
+    let html = convert::document_to_html(&parsed).expect("mixed html");
+    assert!(html.starts_with("<p>"), "{html}");
+    assert!(html.contains("且函数 "), "{html}");
+    assert!(html.contains("<math"), "{html}");
+    assert!(html.contains("是单调函数"), "{html}");
+}
+
+#[test]
+fn document_docx_xml_mixes_text_runs_and_omml() {
+    let parsed = document::parse("且函数 $x^2$ 是单调函数").expect("document mode");
+    let xml = export::document_xml_mixed(&parsed).expect("mixed document.xml");
+    assert!(
+        xml.contains("<w:t xml:space=\"preserve\">且函数 </w:t>"),
+        "{xml}"
+    );
+    assert!(xml.contains("<m:oMath>"), "{xml}");
+    assert!(xml.contains("是单调函数"), "{xml}");
 }

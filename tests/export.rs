@@ -6,6 +6,8 @@
 
 #[path = "../src/convert.rs"]
 mod convert;
+#[path = "../src/document.rs"]
+mod document;
 #[path = "../src/export.rs"]
 mod export;
 #[path = "../src/model.rs"]

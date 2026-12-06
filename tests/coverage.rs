@@ -6,6 +6,8 @@
 
 #[path = "../src/convert.rs"]
 mod convert;
+#[path = "../src/document.rs"]
+mod document;
 #[path = "../src/export.rs"]
 mod export;
 #[path = "../src/model.rs"]
@@ -312,7 +314,42 @@ fn markdown_delimiter_cases() {
         },
         Case {
             input: "$\\frac{1}{2}",
-            body: "$\\frac{1}{2}",
+            body: "\\frac{1}{2}",
+            delimiter: Delimiter::Inline,
+            style_hint: Some(false),
+            warning: true,
+        },
+        Case {
+            input: "\\frac{1}{2}$",
+            body: "\\frac{1}{2}",
+            delimiter: Delimiter::None,
+            style_hint: None,
+            warning: true,
+        },
+        Case {
+            input: "\\[x^2",
+            body: "x^2",
+            delimiter: Delimiter::Display,
+            style_hint: Some(true),
+            warning: true,
+        },
+        Case {
+            input: "x^2 + $y^2$",
+            body: "x^2 + y^2",
+            delimiter: Delimiter::None,
+            style_hint: None,
+            warning: true,
+        },
+        Case {
+            input: "\\text{中文}",
+            body: "\\text{中文}",
+            delimiter: Delimiter::None,
+            style_hint: None,
+            warning: false,
+        },
+        Case {
+            input: "\\text{价格 $5$}",
+            body: "\\text{价格 5}",
             delimiter: Delimiter::None,
             style_hint: None,
             warning: true,
@@ -322,7 +359,7 @@ fn markdown_delimiter_cases() {
             body: "$a$ and $b$",
             delimiter: Delimiter::None,
             style_hint: None,
-            warning: true,
+            warning: false,
         },
     ];
     for case in cases {
@@ -345,6 +382,48 @@ fn markdown_delimiter_cases() {
             case.input
         );
         assert_eq!(normalized.raw, case.input, "raw must stay verbatim");
+    }
+}
+
+#[test]
+fn markdown_document_mode_is_detected() {
+    let input =
+        r"且函数 $y = 3\sin(2x + \varphi)$ 在区间 $[-\frac{\pi}{4}, \frac{\pi}{6}]$ 上是单调函数";
+    let normalized = model::normalize_source(input);
+    let document = normalized
+        .document
+        .as_ref()
+        .expect("prose plus formulas is a document");
+    assert_eq!(document.formula_count(), 2);
+    assert_eq!(normalized.body, input);
+    assert!(normalized.warning.is_none());
+
+    let english = model::normalize_source("Given $x$, find $y$");
+    assert!(
+        english.document.is_some(),
+        "natural-language prose stays a document"
+    );
+
+    let chinese_with_equals = model::normalize_source("当 $x$ = 1 时函数单调");
+    assert!(
+        chinese_with_equals.document.is_some(),
+        "CJK prose may contain operators outside the delimiters"
+    );
+}
+
+#[test]
+fn latex_with_dollar_fragments_stays_formula() {
+    for input in [
+        r"\text{价格 $5$}",
+        r"x^2 + $y^2$",
+        r"ab + $c$",
+        r"\[x\] + y",
+        r"\text{中文}",
+    ] {
+        assert!(
+            model::normalize_source(input).document.is_none(),
+            "{input} must stay in formula mode"
+        );
     }
 }
 

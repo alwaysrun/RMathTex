@@ -6,6 +6,7 @@
 //! fails nor drops characters.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use eframe::egui;
 use latex_rust::{
@@ -13,6 +14,7 @@ use latex_rust::{
     EguiOptions, MathBox, MathFont, MathStyle,
 };
 
+use crate::document::{Document, Inline};
 use crate::model::{source_rows, AppError, ExportStyle, PreviewLabel, RenderKey, Rendered};
 
 /// Gap between stacked preview lines, in units of the preview font size.
@@ -23,6 +25,12 @@ const LINE_ADVANCE_EM: f32 = 1.2;
 const EXPORT_LINE_GAP: (i64, i64) = (7, 20);
 /// [`LINE_ADVANCE_EM`] as an exact ratio for the export layout engine.
 const EXPORT_LINE_ADVANCE: (i64, i64) = (6, 5);
+/// Gap between wrapped document lines, in units of the font size.
+const DOC_LINE_GAP_EM: f32 = 0.35;
+/// Extra gap between two document paragraphs, in units of the font size.
+const DOC_PARAGRAPH_GAP_EM: f32 = 0.55;
+/// Ascent used when a text token exposes no glyph metrics.
+const DOC_FALLBACK_ASCENT_EM: f32 = 0.8;
 
 /// Placeholder characters tried in order when the math face lacks a glyph.
 ///
@@ -150,6 +158,156 @@ impl Renderer {
         self.render_line(src, &options, key, origin, pixels_per_point)
     }
 
+    /// Renders a Markdown document: prose in the UI font, formulas in STIX.
+    ///
+    /// Text and math share one baseline per wrapped line. Math is emitted with
+    /// `pixels_per_point = 1.0` so one em equals the font size in egui points,
+    /// which is the unit [`egui::FontId`] uses for the surrounding prose.
+    pub fn render_document(
+        &self,
+        document: &Document,
+        key: RenderKey,
+        origin: egui::Pos2,
+        wrap_width: f32,
+        ctx: &egui::Context,
+    ) -> Result<Rendered, AppError> {
+        let em = key.font_size_pt as f32;
+        let wrap_width = wrap_width.max(em * 4.0);
+        let font_id = egui::FontId::proportional(em);
+        let color = egui::Color32::from_rgb(key.color[0], key.color[1], key.color[2]);
+        let text_height = ctx.fonts(|fonts| fonts.row_height(&font_id));
+        let mut options = EguiOptions::new();
+        options.font_size_pt = Dim::from_i64(key.font_size_pt);
+        options.color = Color::rgb(key.color[0], key.color[1], key.color[2]);
+        options.display = false;
+
+        let mut paragraphs: Vec<(bool, Vec<DocToken>)> = Vec::new();
+        for paragraph in &document.blocks {
+            let display_block =
+                paragraph.len() == 1 && matches!(paragraph[0], Inline::Math { display: true, .. });
+            let mut tokens = Vec::new();
+            for inline in paragraph {
+                match inline {
+                    Inline::Text(text) => {
+                        for token in text_tokens(text) {
+                            let galley = ctx
+                                .fonts(|fonts| fonts.layout_no_wrap(token, font_id.clone(), color));
+                            let width = galley.size().x;
+                            let baseline = galley
+                                .rows
+                                .first()
+                                .and_then(|row| row.glyphs.first())
+                                .map_or(em * DOC_FALLBACK_ASCENT_EM, |glyph| glyph.pos.y);
+                            tokens.push(DocToken::Text {
+                                galley,
+                                width,
+                                baseline,
+                            });
+                        }
+                    }
+                    Inline::Math { latex, display } => {
+                        let tree = self
+                            .layout_row(latex, &Dim::from_i64(key.font_size_pt), *display)
+                            .map_err(map_error)?;
+                        tokens.push(math_token(latex, *display, &tree, em));
+                    }
+                }
+            }
+            if !tokens.is_empty() {
+                paragraphs.push((display_block, tokens));
+            }
+        }
+
+        let line_gap = em * DOC_LINE_GAP_EM;
+        let paragraph_gap = em * DOC_PARAGRAPH_GAP_EM;
+        let mut shapes = Vec::new();
+        let mut labels = Vec::new();
+        let mut bounds: Option<egui::Rect> = None;
+        let mut cursor_y = origin.y;
+        for (display_block, tokens) in paragraphs {
+            if display_block {
+                let DocToken::Math {
+                    latex,
+                    width,
+                    height,
+                    depth,
+                    ..
+                } = &tokens[0]
+                else {
+                    continue;
+                };
+                let mut display_options = options.clone();
+                display_options.display = true;
+                let x = origin.x + ((wrap_width - width) * 0.5).max(0.0);
+                let mut rendered =
+                    self.render_line(latex, &display_options, key, egui::pos2(x, cursor_y), 1.0)?;
+                merge_rect(&mut bounds, rendered.rect);
+                shapes.append(&mut rendered.shapes);
+                labels.append(&mut rendered.labels);
+                cursor_y += height + depth + line_gap + paragraph_gap;
+                continue;
+            }
+
+            let lines = wrap_tokens(&tokens, wrap_width);
+            for line in lines {
+                let metrics = line_metrics(&line, text_height);
+                let baseline_y = cursor_y + metrics.baseline;
+                let mut x = origin.x;
+                for token in line {
+                    match token {
+                        DocToken::Text {
+                            galley,
+                            width,
+                            baseline,
+                        } => {
+                            let position = egui::pos2(x, baseline_y - baseline);
+                            merge_rect(
+                                &mut bounds,
+                                egui::Rect::from_min_size(position, galley.size()),
+                            );
+                            shapes.push(egui::Shape::galley(position, galley.clone(), color));
+                            x += width;
+                        }
+                        DocToken::Math {
+                            latex,
+                            display,
+                            width,
+                            height,
+                            ..
+                        } => {
+                            let mut math_options = options.clone();
+                            math_options.display = *display;
+                            let mut rendered = self.render_line(
+                                latex,
+                                &math_options,
+                                key,
+                                egui::pos2(x, baseline_y - height),
+                                1.0,
+                            )?;
+                            merge_rect(&mut bounds, rendered.rect);
+                            shapes.append(&mut rendered.shapes);
+                            labels.append(&mut rendered.labels);
+                            x += width;
+                        }
+                    }
+                }
+                cursor_y += metrics.height + line_gap;
+            }
+            cursor_y += paragraph_gap;
+        }
+
+        Ok(Rendered {
+            key,
+            shapes,
+            labels,
+            // The cache invalidates on `rect.min`; pin it to the requested origin
+            // even when the first line's ink starts below it.
+            rect: bounds.map_or(egui::Rect::ZERO, |bounds| {
+                egui::Rect::from_min_size(origin, bounds.size())
+            }),
+        })
+    }
+
     /// Renders one row per line and stacks them from `origin` downwards.
     ///
     /// Blank rows emit no shapes but still advance the cursor, so a blank line
@@ -253,6 +411,150 @@ impl Renderer {
             rect,
         })
     }
+}
+
+/// One measured inline element of a document preview line.
+enum DocToken {
+    /// Prose glyph run, already laid out by egui.
+    Text {
+        /// Laid-out glyphs.
+        galley: Arc<egui::text::Galley>,
+        /// Advance width in egui points.
+        width: f32,
+        /// Baseline offset from the galley top, in egui points.
+        baseline: f32,
+    },
+    /// Formula laid out by the embedded math face.
+    Math {
+        /// LaTeX body without delimiters.
+        latex: String,
+        /// Display style.
+        display: bool,
+        /// Advance width in egui points.
+        width: f32,
+        /// Height above the baseline, in egui points.
+        height: f32,
+        /// Depth below the baseline, in egui points.
+        depth: f32,
+    },
+}
+
+impl DocToken {
+    fn width(&self) -> f32 {
+        match self {
+            Self::Text { width, .. } | Self::Math { width, .. } => *width,
+        }
+    }
+
+    fn is_space_only(&self) -> bool {
+        match self {
+            Self::Text { galley, .. } => galley.job.text.chars().all(char::is_whitespace),
+            Self::Math { .. } => false,
+        }
+    }
+}
+
+/// Vertical metrics shared by every token of one wrapped line.
+struct LineMetrics {
+    /// Distance from the line top to the common baseline.
+    baseline: f32,
+    /// Total line height, baseline plus the deepest descender.
+    height: f32,
+}
+
+fn math_token(latex: &str, display: bool, tree: &MathBox, em: f32) -> DocToken {
+    DocToken::Math {
+        latex: latex.to_owned(),
+        display,
+        width: dim_to_f32(&tree.width) * em,
+        height: dim_to_f32(&tree.height) * em,
+        depth: dim_to_f32(&tree.depth) * em,
+    }
+}
+
+/// Splits prose into break opportunities: CJK characters break per glyph,
+/// Latin words keep their trailing whitespace.
+fn text_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for character in text.chars() {
+        if is_cjk(character) {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            tokens.push(character.to_string());
+        } else if character.is_whitespace() {
+            current.push(' ');
+            tokens.push(std::mem::take(&mut current));
+        } else {
+            current.push(character);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn is_cjk(character: char) -> bool {
+    matches!(character as u32,
+        0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x2FA1F)
+}
+
+/// Greedy line breaking; a token wider than the wrap width overflows alone.
+fn wrap_tokens(tokens: &[DocToken], wrap_width: f32) -> Vec<Vec<&DocToken>> {
+    let mut lines = Vec::new();
+    let mut line: Vec<&DocToken> = Vec::new();
+    let mut width = 0.0f32;
+    for token in tokens {
+        let token_width = token.width();
+        if !line.is_empty() && width + token_width > wrap_width {
+            lines.push(std::mem::take(&mut line));
+            width = 0.0;
+        }
+        if line.is_empty() && token.is_space_only() {
+            continue;
+        }
+        width += token_width;
+        line.push(token);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+
+fn line_metrics(line: &[&DocToken], text_height: f32) -> LineMetrics {
+    let mut has_text = false;
+    let mut text_baseline = 0.0f32;
+    let mut ascent = 0.0f32;
+    let mut descent = 0.0f32;
+    for token in line {
+        match token {
+            DocToken::Text { baseline, .. } => {
+                has_text = true;
+                text_baseline = text_baseline.max(*baseline);
+            }
+            DocToken::Math { height, depth, .. } => {
+                ascent = ascent.max(*height);
+                descent = descent.max(*depth);
+            }
+        }
+    }
+    let baseline = text_baseline.max(ascent);
+    let text_descent = if has_text {
+        (text_height - text_baseline).max(0.0)
+    } else {
+        0.0
+    };
+    LineMetrics {
+        baseline,
+        height: baseline + descent.max(text_descent),
+    }
+}
+
+fn merge_rect(bounds: &mut Option<egui::Rect>, rect: egui::Rect) {
+    *bounds = Some(bounds.map_or(rect, |current| current.union(rect)));
 }
 
 /// Stretches bar delimiters to the height of the body they enclose.
@@ -577,6 +879,13 @@ mod tests {
             .expect("preview renders")
     }
 
+    /// egui only builds its font atlas inside the first frame.
+    fn test_context() -> egui::Context {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        ctx
+    }
+
     fn bar_spans(bx: &MathBox, spans: &mut Vec<Dim>) {
         match &bx.content {
             BoxContent::Line { y1, y2, .. } => spans.push(y1 - y2),
@@ -708,5 +1017,39 @@ mod tests {
         let rendered = preview(r"\frac{中}{文}");
         let text: String = rendered.labels.iter().map(|label| label.text).collect();
         assert_eq!(text, "中文");
+    }
+
+    #[test]
+    fn document_preview_mixes_prose_and_math() {
+        let renderer = Renderer::new().expect("embedded font");
+        let document = crate::document::parse("且函数 $x^2$ 在区间上单调").expect("document mode");
+        let ctx = test_context();
+        let key = RenderKey::document("document", 20, 1.0, [0, 0, 0], 400.0);
+        let rendered = renderer
+            .render_document(&document, key, egui::pos2(0.0, 0.0), 400.0, &ctx)
+            .expect("document renders");
+        assert!(!rendered.shapes.is_empty());
+        assert!(rendered.rect.width() > 0.0);
+        assert!(rendered.rect.height() > 0.0);
+    }
+
+    #[test]
+    fn document_preview_wraps_at_the_given_width() {
+        let renderer = Renderer::new().expect("embedded font");
+        let document = crate::document::parse("前置文字 $x^2$ 中间文字 $y$ 后续文字继续排布")
+            .expect("document");
+        let ctx = test_context();
+        let narrow_key = RenderKey::document("document", 20, 1.0, [0, 0, 0], 120.0);
+        let wide_key = RenderKey::document("document", 20, 1.0, [0, 0, 0], 800.0);
+        let narrow = renderer
+            .render_document(&document, narrow_key, egui::pos2(0.0, 0.0), 120.0, &ctx)
+            .expect("narrow layout");
+        let wide = renderer
+            .render_document(&document, wide_key, egui::pos2(0.0, 0.0), 800.0, &ctx)
+            .expect("wide layout");
+        assert!(
+            narrow.rect.height() > wide.rect.height(),
+            "narrower wrapping must add lines"
+        );
     }
 }

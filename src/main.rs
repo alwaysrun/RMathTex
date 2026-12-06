@@ -11,6 +11,7 @@ mod catalog;
 mod clipboard;
 mod config;
 mod convert;
+mod document;
 mod export;
 mod linearmath;
 mod model;

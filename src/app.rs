@@ -17,10 +17,11 @@ use crate::model::{
     ThemeChoice, AUTO_FLAVOR_FALLBACK, CONFIG_VERSION, DEBOUNCE_MS, DIALOG_ACTIONS_GAP,
     DIALOG_TEXT_SLACK, DPI_CHOICES, EDITOR_ROWS, FONT_SIZE_RANGE, HINT_COPY_MARKDOWN,
     HINT_COPY_OFFICE, HINT_EXIT_POLICY, MSG_CANCELLED, MSG_CONFIG_SAVED, MSG_COPY_OK,
-    MSG_DOCX_OMML_FAILED, MSG_EMPTY_SOURCE, MSG_EXIT_UNSAVED, MSG_EXPORT_OK, MSG_EXTENDED,
-    MSG_IMPORT_OK, MSG_MATHML_UNAVAILABLE, MSG_MD_COPY_OK, MSG_MD_EXPORT_OK, MSG_OMML_UNAVAILABLE,
-    MSG_PLAIN_ONLY, MSG_READY, MSG_UI_FONT_MISSING, MSG_UNSUPPORTED, SOURCE_PANEL_FRACTION,
-    TEXT_EDIT_MARGIN_Y,
+    MSG_DOCX_OMML_FAILED, MSG_DOC_COPY_OK, MSG_DOC_IMAGE_UNSUPPORTED, MSG_DOC_MD_COPY_OK,
+    MSG_DOC_MD_EXPORT_OK, MSG_DOC_READY, MSG_EMPTY_SOURCE, MSG_EXIT_UNSAVED, MSG_EXPORT_OK,
+    MSG_EXTENDED, MSG_IMPORT_OK, MSG_MATHML_UNAVAILABLE, MSG_MD_COPY_OK, MSG_MD_EXPORT_OK,
+    MSG_OMML_UNAVAILABLE, MSG_PLAIN_ONLY, MSG_READY, MSG_UI_FONT_MISSING, MSG_UNSUPPORTED,
+    SOURCE_PANEL_FRACTION, TEXT_EDIT_MARGIN_Y,
 };
 use crate::render::Renderer;
 
@@ -132,15 +133,25 @@ impl RMathTexApp {
         }
     }
 
-    fn render_key(&self, ctx: &egui::Context) -> RenderKey {
+    fn render_key(&self, ctx: &egui::Context, wrap_width: Option<f32>) -> RenderKey {
         let color = ctx.style().visuals.text_color().to_array();
-        RenderKey::new(
-            &self.normalized.body,
-            self.font_size_pt,
-            self.display(),
-            ctx.pixels_per_point(),
-            [color[0], color[1], color[2]],
-        )
+        let rgb = [color[0], color[1], color[2]];
+        match wrap_width {
+            Some(width) => RenderKey::document(
+                &self.normalized.body,
+                self.font_size_pt,
+                ctx.pixels_per_point(),
+                rgb,
+                width,
+            ),
+            None => RenderKey::new(
+                &self.normalized.body,
+                self.font_size_pt,
+                self.display(),
+                ctx.pixels_per_point(),
+                rgb,
+            ),
+        }
     }
 
     fn export_style(&self) -> ExportStyle {
@@ -161,7 +172,12 @@ impl RMathTexApp {
     }
 
     /// Pure read: wraps the normalized body for all three Markdown paths.
+    ///
+    /// Document mode has no wrapper: the original Markdown is the payload.
     fn markdown_output(&self) -> String {
+        if self.normalized.document.is_some() {
+            return self.normalized.body.clone();
+        }
         to_markdown(&self.normalized.body, self.effective_flavor())
     }
 
@@ -170,7 +186,15 @@ impl RMathTexApp {
         self.display_override = None;
         self.last_edit = Some(Instant::now());
         self.mark_edited();
-        self.notice = if let Some(error) = model::validate_source(&self.normalized.body) {
+        self.notice = if let Some(document) = &self.normalized.document {
+            match model::validate_size(&self.normalized.body) {
+                Some(error) => Notice::error(error.code, error.message),
+                None => Notice::info(fill(
+                    MSG_DOC_READY,
+                    &[("count", &document.formula_count().to_string())],
+                )),
+            }
+        } else if let Some(error) = model::validate_source(&self.normalized.body) {
             Notice::error(error.code, error.message)
         } else if let Some(warning) = self.normalized.warning {
             Notice::warn("E104", warning)
@@ -201,6 +225,12 @@ impl RMathTexApp {
     }
 
     fn precheck(&self) -> Option<AppError> {
+        if let Some(document) = &self.normalized.document {
+            if document.formula_count() == 0 {
+                return Some(AppError::new("E103", MSG_EMPTY_SOURCE));
+            }
+            return model::validate_size(&self.normalized.body);
+        }
         if self.normalized.body.is_empty() {
             return Some(AppError::new("E103", MSG_EMPTY_SOURCE));
         }
@@ -297,6 +327,22 @@ impl RMathTexApp {
             self.fail(error);
             return;
         }
+        if let Some(document) = self.normalized.document.clone() {
+            match convert::document_to_html(&document) {
+                Ok(fragment) => match clipboard::write_document(&fragment, &self.normalized.body) {
+                    Ok(written) => {
+                        self.copied_since_edit = true;
+                        self.notice = Notice::info(fill(
+                            MSG_DOC_COPY_OK,
+                            &[("formats", &written.join(" + "))],
+                        ));
+                    }
+                    Err(error) => self.fail(error),
+                },
+                Err(error) => self.fail(error),
+            }
+            return;
+        }
         let body = self.normalized.body.clone();
         let display = self.display();
         let coverage = convert::check_capability(&body);
@@ -363,12 +409,16 @@ impl RMathTexApp {
             return;
         }
         let text = self.markdown_output();
+        let document = self.normalized.document.is_some();
         let flavor = self.effective_flavor();
         match clipboard::write_text(&text) {
             Ok(()) => {
                 self.copied_since_edit = true;
-                let notice = fill(MSG_MD_COPY_OK, &[("flavor", flavor.flavor_name())]);
-                self.notice = Notice::info(notice);
+                self.notice = if document {
+                    Notice::info(MSG_DOC_MD_COPY_OK)
+                } else {
+                    Notice::info(fill(MSG_MD_COPY_OK, &[("flavor", flavor.flavor_name())]))
+                };
             }
             Err(error) => self.fail(error),
         }
@@ -379,14 +429,22 @@ impl RMathTexApp {
             self.fail(error);
             return;
         }
-        let coverage = convert::check_capability(&self.normalized.body);
-        if coverage.level == CoverageLevel::Unsupported {
-            let text = fill(
-                MSG_UNSUPPORTED,
-                &[("commands", &coverage.blocked.join(", "))],
-            );
-            self.notice = Notice::error("E302", text);
-            return;
+        let document = self.normalized.document.is_some();
+        if document {
+            if matches!(target, ExportTarget::Svg | ExportTarget::Png) {
+                self.fail(AppError::new("E606", MSG_DOC_IMAGE_UNSUPPORTED));
+                return;
+            }
+        } else {
+            let coverage = convert::check_capability(&self.normalized.body);
+            if coverage.level == CoverageLevel::Unsupported {
+                let text = fill(
+                    MSG_UNSUPPORTED,
+                    &[("commands", &coverage.blocked.join(", "))],
+                );
+                self.notice = Notice::error("E302", text);
+                return;
+            }
         }
         let style = self.export_style();
         let bytes = match self.build_export(target, &style) {
@@ -398,13 +456,17 @@ impl RMathTexApp {
                 self.exported_since_edit = true;
                 let path = path.display().to_string();
                 self.notice = if target == ExportTarget::Markdown {
-                    Notice::info(fill(
-                        MSG_MD_EXPORT_OK,
-                        &[
-                            ("flavor", self.effective_flavor().flavor_name()),
-                            ("path", &path),
-                        ],
-                    ))
+                    if document {
+                        Notice::info(fill(MSG_DOC_MD_EXPORT_OK, &[("path", &path)]))
+                    } else {
+                        Notice::info(fill(
+                            MSG_MD_EXPORT_OK,
+                            &[
+                                ("flavor", self.effective_flavor().flavor_name()),
+                                ("path", &path),
+                            ],
+                        ))
+                    }
                 } else {
                     Notice::info(fill(
                         MSG_EXPORT_OK,
@@ -429,6 +491,15 @@ impl RMathTexApp {
     }
 
     fn build_export(&self, target: ExportTarget, style: &ExportStyle) -> Result<Vec<u8>, AppError> {
+        if let Some(document) = &self.normalized.document {
+            return match target {
+                ExportTarget::Docx => export::docx_document(document),
+                ExportTarget::Markdown => Ok(self.normalized.body.clone().into_bytes()),
+                ExportTarget::Svg | ExportTarget::Png => {
+                    Err(AppError::new("E606", MSG_DOC_IMAGE_UNSUPPORTED))
+                }
+            };
+        }
         let body = &self.normalized.body;
         match target {
             ExportTarget::Svg => {
@@ -1012,6 +1083,10 @@ impl RMathTexApp {
         if !self.ime_composing && self.source != self.normalized.raw {
             self.on_source_changed();
         }
+        if let Some(document) = self.normalized.document.clone() {
+            self.preview_document(ctx, ui, &document);
+            return;
+        }
         if self.normalized.body.is_empty()
             || model::validate_source(&self.normalized.body).is_some()
         {
@@ -1023,14 +1098,11 @@ impl RMathTexApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let origin = ui.available_rect_before_wrap().min;
-                let key = self.render_key(ctx);
+                let key = self.render_key(ctx, None);
                 let pending = self
                     .last_edit
                     .is_some_and(|edited| edited.elapsed() < Duration::from_millis(DEBOUNCE_MS));
-                let stale = match &self.cache {
-                    None => true,
-                    Some(cached) => cached.key != key || cached.rect.min != origin,
-                };
+                let stale = self.cached_stale(&key, origin);
                 if pending {
                     ctx.request_repaint_after(Duration::from_millis(DEBOUNCE_MS));
                 } else if stale {
@@ -1040,14 +1112,64 @@ impl RMathTexApp {
                         Err(error) => self.fail(error),
                     }
                 }
-                if let Some(cached) = &self.cache {
-                    let size = cached.rect.size().max(egui::vec2(0.0, 0.0));
-                    ui.allocate_exact_size(size, Sense::hover());
-                    let painter = ui.painter();
-                    painter.add(egui::Shape::Vec(cached.shapes.clone()));
-                    paint_fallback_glyphs(painter, cached);
-                }
+                self.paint_cached(ui);
             });
+    }
+
+    /// Document preview: prose wraps at the panel width, formulas share the
+    /// baseline of their line.
+    fn preview_document(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        document: &crate::document::Document,
+    ) {
+        if model::validate_size(&self.normalized.body).is_some() {
+            self.cache = None;
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_source("preview_scroll_document")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let origin = ui.available_rect_before_wrap().min;
+                let wrap_width = ui.available_width().max(1.0);
+                let key = self.render_key(ctx, Some(wrap_width));
+                let pending = self
+                    .last_edit
+                    .is_some_and(|edited| edited.elapsed() < Duration::from_millis(DEBOUNCE_MS));
+                let stale = self.cached_stale(&key, origin);
+                if pending {
+                    ctx.request_repaint_after(Duration::from_millis(DEBOUNCE_MS));
+                } else if stale {
+                    self.last_edit = None;
+                    match self
+                        .renderer
+                        .render_document(document, key, origin, wrap_width, ctx)
+                    {
+                        Ok(rendered) => self.cache = Some(rendered),
+                        Err(error) => self.fail(error),
+                    }
+                }
+                self.paint_cached(ui);
+            });
+    }
+
+    fn cached_stale(&self, key: &RenderKey, origin: egui::Pos2) -> bool {
+        match &self.cache {
+            None => true,
+            Some(cached) => cached.key != *key || cached.rect.min != origin,
+        }
+    }
+
+    fn paint_cached(&self, ui: &mut egui::Ui) {
+        if let Some(cached) = &self.cache {
+            let size = cached.rect.size().max(egui::vec2(0.0, 0.0));
+            ui.allocate_exact_size(size, Sense::hover());
+            let painter = ui.painter();
+            painter.add(egui::Shape::Vec(cached.shapes.clone()));
+            paint_fallback_glyphs(painter, cached);
+        }
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
