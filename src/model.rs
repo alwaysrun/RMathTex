@@ -43,6 +43,8 @@ pub const MIN_WINDOW_SIZE: [f32; 2] = [720.0, 480.0];
 pub const EDITOR_ROWS: usize = 4;
 /// Vertical margin egui puts around a multiline `TextEdit` (2pt top + 2pt bottom).
 pub const TEXT_EDIT_MARGIN_Y: f32 = 4.0;
+/// Width of the two text fields in the find/replace bar.
+pub const FIND_FIELD_WIDTH: f32 = 160.0;
 /// Share of the workspace height the source editor occupies by default.
 pub const SOURCE_PANEL_FRACTION: f32 = 1.0 / 3.0;
 /// Gap between the confirmation text and its action buttons.
@@ -53,6 +55,8 @@ pub const DIALOG_TEXT_SLACK: f32 = 2.0;
 pub const CF_UNICODETEXT: u32 = 13;
 /// CF_HTML clipboard format name.
 pub const CF_HTML_FORMAT_NAME: &str = "HTML Format";
+/// Registered RTF clipboard format name used by the native math path.
+pub const RTF_FORMAT_NAME: &str = "Rich Text Format";
 /// Registered MathML clipboard format names, primary first.
 pub const MATHML_FORMAT_NAMES: [&str; 2] = ["MathML", "MathML Presentation"];
 /// Flavor used when the body carries no delimiter and the user follows input.
@@ -106,7 +110,7 @@ pub const UI_SYMBOL_FONT_CANDIDATES: [(&str, &str); 2] = [
 /// Status bar text shown at startup.
 pub const MSG_READY: &str = "就绪 · 输入 LaTeX 公式";
 /// `{formats}` = clipboard formats that were actually written.
-pub const MSG_COPY_OK: &str = "已写入 {formats}，可在 Word / PPT / WPS 中粘贴";
+pub const MSG_COPY_OK: &str = "已写入 {formats}，可在 Word / PowerPoint 中粘贴；WPS 请导出 DOCX";
 /// `{flavor}` = Markdown flavor name.
 pub const MSG_MD_COPY_OK: &str = "已复制 Markdown（{flavor}）到剪贴板";
 /// Import success text.
@@ -121,6 +125,9 @@ pub const MSG_CANCELLED: &str = "已取消导出";
 pub const MSG_MATHML_UNAVAILABLE: &str = "MathML 路径不可用，已写入 OMML";
 /// OMML unavailable, therefore docx export is unavailable.
 pub const MSG_OMML_UNAVAILABLE: &str = "OMML 不可用：docx 导出已禁用，可导出 SVG/PNG/Markdown";
+/// RTF math payload could not be produced, so Office 2019 falls back to text.
+pub const MSG_RTF_UNAVAILABLE: &str =
+    "RTF 公式写入失败，Office 2019 可能无法粘贴为可编辑公式；建议导出 .docx";
 /// Extended formula: only the OMML clipboard path is trustworthy.
 pub const MSG_EXTENDED: &str =
     "多行公式的剪贴板主路径不可用，已改用 OMML；如需完整结构建议导出 .docx";
@@ -177,6 +184,10 @@ pub const HINT_COPY_MARKDOWN: &str =
 pub const MSG_EXIT_UNSAVED: &str = "当前公式尚未保存，退出后编辑内容将丢失。";
 /// Hint about where the exit confirmation criterion is configured.
 pub const HINT_EXIT_POLICY: &str = "可在「设置 → 退出提示」中调整判定方式";
+/// Find bar has no occurrence of the current query.
+pub const MSG_FIND_NONE: &str = "未找到匹配内容";
+/// `{count}` = number of replacements performed by Replace All.
+pub const MSG_REPLACE_ALL_OK: &str = "已替换 {count} 处";
 
 // -------------------------------------------------------------------- types
 

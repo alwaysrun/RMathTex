@@ -6,20 +6,23 @@ use crate::convert;
 use crate::linearmath;
 use crate::model::{
     normalize_source, AppError, CF_HTML_FORMAT_NAME, CF_UNICODETEXT, CLIPBOARD_ATTEMPTS,
-    MATHML_FORMAT_NAMES, MSG_CLIPBOARD_BUSY, MSG_NO_FORMULA,
+    MATHML_FORMAT_NAMES, MSG_CLIPBOARD_BUSY, MSG_NO_FORMULA, RTF_FORMAT_NAME,
 };
 
-/// Writes MathML, CF_HTML and plain LaTeX in one clipboard transaction.
+/// Writes RTF math, MathML, CF_HTML and plain LaTeX in one clipboard transaction.
 ///
 /// Word ignores raw OMML inside `HTML Format` but converts a MathML fragment
 /// into a native equation, so the HTML payload carries MathML whenever it is
 /// available; OMML is only a fallback for hosts without a MathML parser.
+/// The RTF payload is the compatibility path for Word 2007+ hosts whose MathML
+/// clipboard importer is missing or lossy, notably Office 2019.
 /// Every format is attempted even when an earlier one fails, because Office
 /// negotiates whichever format it prefers. Returns the formats actually stored.
 pub fn write_office(
     latex: &str,
     mathml: Option<&str>,
     omml: Option<&str>,
+    display: bool,
 ) -> Result<Vec<&'static str>, AppError> {
     let _clipboard = open()?;
     raw::empty().map_err(|error| AppError::caused("E403", "剪贴板清空失败", error))?;
@@ -41,6 +44,18 @@ pub fn write_office(
             let html = cf_html(&fragment);
             if raw::set_without_clear(format.get(), &html).is_ok() {
                 written.push(CF_HTML_FORMAT_NAME);
+            }
+        }
+    }
+    if let Some(omml) = omml {
+        // The returned format list is the error channel: when this conversion
+        // or the write fails, the caller warns instead of silently leaving
+        // Office 2019 with the plain-text fallback.
+        if let Ok(rtf) = convert::omml_to_rtf(omml, display) {
+            if let Ok(format) = format_code(RTF_FORMAT_NAME) {
+                if raw::set_without_clear(format.get(), rtf.as_bytes()).is_ok() {
+                    written.push(RTF_FORMAT_NAME);
+                }
             }
         }
     }

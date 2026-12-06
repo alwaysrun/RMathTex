@@ -12,6 +12,7 @@ The application is a single native binary with no WebView, no bundled LaTeX dist
 - **Markdown input and output** — accepts bare LaTeX as well as `$…$`, `$$…$$`, `\(…\)`, `\[…\]` and GitHub ```` ```math ```` fences. Output form can follow the input or be forced to inline, display or fenced.
 - **Formula catalog** — 9 built-in categories (basic structures, Greek letters, operators and relations, sets and logic, arrows, calculus and large operators, functions and accents, matrices and cases, common university formulas). Clicking an entry inserts it at the cursor or replaces the selection.
 - **Configurable favorites bar** — pick the formulas shown on the toolbar; the choice is stored in `RMathTex.json` next to the executable and survives restarts.
+- **Find and replace** — `Ctrl+F` opens a find/replace bar above the source editor with case-sensitive matching, wrap-around next/previous, replace and replace-all. Replace-all with an empty replacement removes decoration characters such as Markdown `**` in one step.
 - **Explicit failure reporting** — the status bar shows the clipboard formats actually written, export paths and error codes. Unsupported constructs and conversion failures are reported instead of producing broken output.
 - **Missing-glyph fallback** — the embedded math font has no CJK coverage; characters it lacks are drawn with a system font in the preview instead of failing the whole render. Preview refreshes are frozen while an IME composition is active.
 
@@ -55,13 +56,17 @@ The window is split vertically: the preview occupies the upper area, the LaTeX s
 | `Ctrl+Shift+V` | Import equation copied in Word |
 | `Ctrl+Shift+M` | Copy as Markdown plain text |
 | `Ctrl+Enter` | Insert a blank line at the caret |
+| `Ctrl+F` | Open the find bar (searches the current selection when there is one) |
+| `Ctrl+H` | Open the find bar with the replacement field focused |
+| `Enter` / `Shift+Enter` | While the bar is open: next / previous match |
+| `Esc` | Close the find bar and return focus to the editor |
 
 ### Menus
 
 | Menu | Contents |
 | --- | --- |
 | File (文件) | Export SVG / PNG / DOCX / Markdown, exit |
-| Edit (编辑) | Copy to Office, import from Office, copy as Markdown, insert blank line |
+| Edit (编辑) | Copy to Office, import from Office, copy as Markdown, find/replace, insert blank line |
 | Formulas (公式) | The 9 built-in formula categories |
 | Settings (设置) | Font size (10–32 pt), Display / Text style, theme, PNG background and DPI, Markdown output form, exit-confirmation policy |
 | Favorites (常用公式) | Choose the formulas shown on the toolbar, restore defaults |

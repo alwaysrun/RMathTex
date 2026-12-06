@@ -15,12 +15,13 @@ use crate::model::{
     self, to_markdown, AppError, CoverageLevel, Delimiter, ExitSavePolicy, ExportStyle,
     ExportTarget, Level, NormalizedSource, Notice, PngBackgroundChoice, RenderKey, Rendered,
     ThemeChoice, AUTO_FLAVOR_FALLBACK, CONFIG_VERSION, DEBOUNCE_MS, DIALOG_ACTIONS_GAP,
-    DIALOG_TEXT_SLACK, DPI_CHOICES, EDITOR_ROWS, FONT_SIZE_RANGE, HINT_COPY_MARKDOWN,
-    HINT_COPY_OFFICE, HINT_EXIT_POLICY, MSG_CANCELLED, MSG_CONFIG_SAVED, MSG_COPY_OK,
-    MSG_DOCX_OMML_FAILED, MSG_DOC_COPY_OK, MSG_DOC_IMAGE_UNSUPPORTED, MSG_DOC_MD_COPY_OK,
-    MSG_DOC_MD_EXPORT_OK, MSG_DOC_READY, MSG_EMPTY_SOURCE, MSG_EXIT_UNSAVED, MSG_EXPORT_OK,
-    MSG_EXTENDED, MSG_IMPORT_OK, MSG_MATHML_UNAVAILABLE, MSG_MD_COPY_OK, MSG_MD_EXPORT_OK,
-    MSG_OMML_UNAVAILABLE, MSG_PLAIN_ONLY, MSG_READY, MSG_UI_FONT_MISSING, MSG_UNSUPPORTED,
+    DIALOG_TEXT_SLACK, DPI_CHOICES, EDITOR_ROWS, FIND_FIELD_WIDTH, FONT_SIZE_RANGE,
+    HINT_COPY_MARKDOWN, HINT_COPY_OFFICE, HINT_EXIT_POLICY, MSG_CANCELLED, MSG_CONFIG_SAVED,
+    MSG_COPY_OK, MSG_DOCX_OMML_FAILED, MSG_DOC_COPY_OK, MSG_DOC_IMAGE_UNSUPPORTED,
+    MSG_DOC_MD_COPY_OK, MSG_DOC_MD_EXPORT_OK, MSG_DOC_READY, MSG_EMPTY_SOURCE, MSG_EXIT_UNSAVED,
+    MSG_EXPORT_OK, MSG_EXTENDED, MSG_FIND_NONE, MSG_IMPORT_OK, MSG_MATHML_UNAVAILABLE,
+    MSG_MD_COPY_OK, MSG_MD_EXPORT_OK, MSG_OMML_UNAVAILABLE, MSG_PLAIN_ONLY, MSG_READY,
+    MSG_REPLACE_ALL_OK, MSG_RTF_UNAVAILABLE, MSG_UI_FONT_MISSING, MSG_UNSUPPORTED, RTF_FORMAT_NAME,
     SOURCE_PANEL_FRACTION, TEXT_EDIT_MARGIN_Y,
 };
 use crate::render::Renderer;
@@ -60,6 +61,14 @@ pub struct RMathTexApp {
     /// egui stores the raw preedit (pinyin) in the bound string, so the preview
     /// must not refresh until the candidate is committed.
     ime_composing: bool,
+    /// Whether the find/replace bar is shown above the source editor.
+    show_find_replace: bool,
+    /// Text searched in the editor.
+    find_query: String,
+    /// Replacement applied by the replace actions; empty means delete.
+    replace_text: String,
+    /// Whether the search compares characters case-sensitively.
+    match_case: bool,
 }
 
 impl RMathTexApp {
@@ -108,6 +117,10 @@ impl RMathTexApp {
             show_exit_confirm: false,
             exit_confirmed: false,
             ime_composing: false,
+            show_find_replace: false,
+            find_query: String::new(),
+            replace_text: String::new(),
+            match_case: false,
         })
     }
 
@@ -366,16 +379,20 @@ impl RMathTexApp {
                 convert::to_omml(&body).ok(),
             )
         };
-        let written = match clipboard::write_office(&body, mathml.as_deref(), omml.as_deref()) {
-            Ok(written) => written,
-            Err(error) => return self.fail(error),
-        };
+        let written =
+            match clipboard::write_office(&body, mathml.as_deref(), omml.as_deref(), display) {
+                Ok(written) => written,
+                Err(error) => return self.fail(error),
+            };
         self.copied_since_edit = true;
         let base = fill(MSG_COPY_OK, &[("formats", &written.join(" + "))]);
+        let rtf_written = written.contains(&RTF_FORMAT_NAME);
         let warning = if coverage.level == CoverageLevel::Extended {
             Some(("E305", MSG_EXTENDED))
         } else if mathml.is_none() && omml.is_none() {
             Some(("E303", MSG_PLAIN_ONLY))
+        } else if omml.is_some() && !rtf_written {
+            Some(("E306", MSG_RTF_UNAVAILABLE))
         } else if mathml.is_none() {
             Some(("E301", MSG_MATHML_UNAVAILABLE))
         } else if omml.is_none() {
@@ -533,12 +550,16 @@ impl RMathTexApp {
         let paste = KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::V);
         let markdown = KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::M);
         let blank_line = KeyboardShortcut::new(Modifiers::CTRL, Key::Enter);
-        let (copy, paste, markdown, blank_line) = ctx.input_mut(|input| {
+        let find = KeyboardShortcut::new(Modifiers::CTRL, Key::F);
+        let replace = KeyboardShortcut::new(Modifiers::CTRL, Key::H);
+        let (copy, paste, markdown, blank_line, find, replace) = ctx.input_mut(|input| {
             (
                 input.consume_shortcut(&copy),
                 input.consume_shortcut(&paste),
                 input.consume_shortcut(&markdown),
                 input.consume_shortcut(&blank_line),
+                input.consume_shortcut(&find),
+                input.consume_shortcut(&replace),
             )
         });
         if copy {
@@ -567,6 +588,13 @@ impl RMathTexApp {
         if blank_line {
             self.insert_blank_line(ctx, true);
         }
+        if find {
+            self.open_find_bar(ctx, false);
+        }
+        if replace {
+            self.open_find_bar(ctx, true);
+        }
+        self.handle_find_keys(ctx);
     }
 
     // --------------------------------------------------------------------- UI
@@ -617,6 +645,13 @@ impl RMathTexApp {
                     self.copy_markdown();
                 }
                 ui.separator();
+                if ui
+                    .add(egui::Button::new("查找/替换").shortcut_text("Ctrl+F"))
+                    .clicked()
+                {
+                    ui.close_menu();
+                    self.open_find_bar(ctx, false);
+                }
                 if ui
                     .add(egui::Button::new("插入空行").shortcut_text("Ctrl+Enter"))
                     .clicked()
@@ -1016,6 +1051,214 @@ impl RMathTexApp {
         self.on_source_changed();
     }
 
+    // ---------------------------------------------------------- find / replace
+
+    /// Opens the find/replace bar, seeding the query from the current selection.
+    ///
+    /// A non-empty single-line selection becomes the query, matching the usual
+    /// "find what I just selected" workflow.
+    fn open_find_bar(&mut self, ctx: &egui::Context, focus_replace: bool) {
+        if !self.show_find_replace {
+            if let Some((start, end)) = self.editor_selection(ctx) {
+                let selected: String = self.source.chars().skip(start).take(end - start).collect();
+                if !selected.is_empty() && !selected.contains('\n') {
+                    self.find_query = selected;
+                }
+            }
+            self.show_find_replace = true;
+        }
+        let (id, length) = if focus_replace {
+            (Self::replace_query_id(), self.replace_text.chars().count())
+        } else {
+            (Self::find_query_id(), self.find_query.chars().count())
+        };
+        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(0),
+            CCursor::new(length),
+        )));
+        state.store(ctx, id);
+        ctx.memory_mut(|memory| memory.request_focus(id));
+    }
+
+    /// Closes the bar and returns keyboard focus to the source editor.
+    fn close_find_bar(&mut self, ctx: &egui::Context) {
+        self.show_find_replace = false;
+        ctx.memory_mut(|memory| memory.request_focus(Self::editor_id()));
+    }
+
+    /// Current editor selection as sorted, clamped character indices.
+    fn editor_selection(&self, ctx: &egui::Context) -> Option<(usize, usize)> {
+        let state = egui::TextEdit::load_state(ctx, Self::editor_id())?;
+        let range = state.cursor.char_range()?;
+        let total = self.source.chars().count();
+        let start = range.primary.index.min(range.secondary.index).min(total);
+        let end = range.primary.index.max(range.secondary.index).min(total);
+        Some((start, end))
+    }
+
+    /// Selects `start..end` in the editor and focuses it so the match is visible.
+    fn select_in_editor(&self, ctx: &egui::Context, start: usize, end: usize) {
+        let id = Self::editor_id();
+        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(start),
+            CCursor::new(end),
+        )));
+        state.store(ctx, id);
+        ctx.memory_mut(|memory| memory.request_focus(id));
+    }
+
+    /// Selects the next or previous occurrence of the query, wrapping around.
+    fn find_next(&mut self, ctx: &egui::Context, backwards: bool) {
+        let needle: Vec<char> = self.find_query.chars().collect();
+        if needle.is_empty() {
+            return;
+        }
+        let haystack: Vec<char> = self.source.chars().collect();
+        let (start, end) = self.editor_selection(ctx).unwrap_or((0, 0));
+        let found = if backwards {
+            find_before(&haystack, &needle, start, self.match_case)
+                .or_else(|| find_before(&haystack, &needle, haystack.len(), self.match_case))
+        } else {
+            find_at_or_after(&haystack, &needle, end, self.match_case)
+                .or_else(|| find_at_or_after(&haystack, &needle, 0, self.match_case))
+        };
+        match found {
+            Some(match_start) => {
+                self.select_in_editor(ctx, match_start, match_start + needle.len())
+            }
+            None => self.show_find_notice(MSG_FIND_NONE),
+        }
+    }
+
+    /// Shows a find/replace message unless an error or warning is pending.
+    ///
+    /// Replacements can invalidate the formula (size or nesting); that notice
+    /// must survive, because it explains why the preview stopped updating.
+    fn show_find_notice(&mut self, text: impl Into<String>) {
+        if self.notice.level == Level::Info {
+            self.notice = Notice::info(text);
+        }
+    }
+
+    /// Replaces the selected occurrence, or jumps to the next one first.
+    fn replace_current(&mut self, ctx: &egui::Context) {
+        let needle: Vec<char> = self.find_query.chars().collect();
+        if needle.is_empty() {
+            return;
+        }
+        if let Some((start, end)) = self.editor_selection(ctx) {
+            let selected_matches = end - start == needle.len()
+                && self
+                    .source
+                    .chars()
+                    .skip(start)
+                    .take(end - start)
+                    .zip(needle.iter())
+                    .all(|(found, wanted)| char_eq(found, *wanted, self.match_case));
+            if selected_matches {
+                let replacement = self.replace_text.clone();
+                let start_byte = char_to_byte(&self.source, start);
+                let end_byte = char_to_byte(&self.source, end);
+                self.source
+                    .replace_range(start_byte..end_byte, &replacement);
+                let caret = start + replacement.chars().count();
+                self.on_source_changed();
+                self.select_in_editor(ctx, caret, caret);
+                self.find_next(ctx, false);
+                return;
+            }
+        }
+        self.find_next(ctx, false);
+    }
+
+    /// Replaces every occurrence of the query and reports the count.
+    fn replace_all(&mut self, ctx: &egui::Context) {
+        if self.find_query.is_empty() {
+            return;
+        }
+        let (text, count) = replace_all_matches(
+            &self.source,
+            &self.find_query,
+            &self.replace_text,
+            self.match_case,
+        );
+        if count == 0 {
+            self.show_find_notice(MSG_FIND_NONE);
+            return;
+        }
+        let caret = self
+            .editor_selection(ctx)
+            .map_or(0, |(start, _)| start)
+            .min(text.chars().count());
+        self.source = text;
+        self.on_source_changed();
+        // Focus stays in the bar: Replace All is usually repeated or followed by
+        // closing the bar, so only the stored caret has to remain valid.
+        let id = Self::editor_id();
+        let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+        state
+            .cursor
+            .set_char_range(Some(CCursorRange::one(CCursor::new(caret))));
+        state.store(ctx, id);
+        let text = fill(MSG_REPLACE_ALL_OK, &[("count", &count.to_string())]);
+        self.show_find_notice(text);
+    }
+
+    /// Handles Enter navigation and Escape while the find bar is open.
+    ///
+    /// The editor keeps focus after a jump so the selection stays visible, so
+    /// Enter is consumed here until the bar is closed; repeated presses then
+    /// mean "find next" instead of newline insertion.
+    fn handle_find_keys(&mut self, ctx: &egui::Context) {
+        if !self.show_find_replace || self.ime_composing {
+            return;
+        }
+        let (find_focus, replace_focus, editor_focus) = ctx.memory(|memory| {
+            (
+                memory.has_focus(Self::find_query_id()),
+                memory.has_focus(Self::replace_query_id()),
+                memory.has_focus(Self::editor_id()),
+            )
+        });
+        if !ctx.memory(|memory| memory.any_popup_open()) {
+            let escape = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
+            if escape {
+                self.close_find_bar(ctx);
+                return;
+            }
+        }
+        if !(find_focus || replace_focus || editor_focus) {
+            return;
+        }
+        // Shift+Enter must be consumed before the bare Enter, because
+        // `consume_key` ignores the extra Shift modifier.
+        let (shift_enter, enter) = ctx.input_mut(|input| {
+            (
+                input.consume_key(Modifiers::SHIFT, Key::Enter),
+                input.consume_key(Modifiers::NONE, Key::Enter),
+            )
+        });
+        if shift_enter {
+            self.find_next(ctx, true);
+        } else if enter {
+            if replace_focus {
+                self.replace_current(ctx);
+            } else {
+                self.find_next(ctx, false);
+            }
+        }
+    }
+
+    fn find_query_id() -> egui::Id {
+        egui::Id::new("find_query_editor")
+    }
+
+    fn replace_query_id() -> egui::Id {
+        egui::Id::new("replace_query_editor")
+    }
+
     fn editor_id() -> egui::Id {
         egui::Id::new("latex_source_editor")
     }
@@ -1051,8 +1294,78 @@ impl RMathTexApp {
         }
     }
 
+    /// Two-row find/replace bar shown above the source editor.
+    fn find_replace_bar(&mut self, ui: &mut egui::Ui) {
+        let has_query = !self.find_query.is_empty();
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label("查找");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.find_query)
+                        .id(Self::find_query_id())
+                        .hint_text("要查找的文本")
+                        .desired_width(FIND_FIELD_WIDTH),
+                );
+                if ui
+                    .add_enabled(has_query, egui::Button::new("上一个"))
+                    .clicked()
+                {
+                    self.find_next(ui.ctx(), true);
+                }
+                if ui
+                    .add_enabled(has_query, egui::Button::new("下一个"))
+                    .clicked()
+                {
+                    self.find_next(ui.ctx(), false);
+                }
+                ui.checkbox(&mut self.match_case, "区分大小写");
+                if has_query {
+                    let count = count_matches(&self.source, &self.find_query, self.match_case);
+                    let text = if count == 0 {
+                        "无匹配".to_owned()
+                    } else {
+                        format!("{count} 处")
+                    };
+                    ui.label(RichText::new(text).small().weak());
+                }
+                if ui.small_button("✕").on_hover_text("关闭查找栏").clicked() {
+                    self.close_find_bar(ui.ctx());
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("替换");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.replace_text)
+                        .id(Self::replace_query_id())
+                        .hint_text("替换为（留空即删除）")
+                        .desired_width(FIND_FIELD_WIDTH),
+                );
+                if ui
+                    .add_enabled(has_query, egui::Button::new("替换"))
+                    .clicked()
+                {
+                    self.replace_current(ui.ctx());
+                }
+                if ui
+                    .add_enabled(has_query, egui::Button::new("全部替换"))
+                    .clicked()
+                {
+                    self.replace_all(ui.ctx());
+                }
+                ui.label(
+                    RichText::new("Enter 下一个 · Shift+Enter 上一个 · Esc 关闭")
+                        .small()
+                        .weak(),
+                );
+            });
+        });
+    }
+
     fn editor(&mut self, ui: &mut egui::Ui) {
         ui.label("LaTeX 源码");
+        if self.show_find_replace {
+            self.find_replace_bar(ui);
+        }
         self.absorb_linear_paste(ui.ctx());
         egui::ScrollArea::vertical()
             .id_source("source_editor")
@@ -1340,10 +1653,143 @@ fn char_to_byte(text: &str, index: usize) -> usize {
         .map_or(text.len(), |(byte, _)| byte)
 }
 
+/// Character comparison used by the find/replace actions.
+///
+/// The case-insensitive branch falls back to the original character when a
+/// case mapping expands to several characters, so indices cannot shift.
+fn char_eq(found: char, wanted: char, match_case: bool) -> bool {
+    if match_case {
+        return found == wanted;
+    }
+    found == wanted || found.to_lowercase().eq(wanted.to_lowercase())
+}
+
+/// Whether `needle` occurs at `start` in `haystack`.
+fn matches_at(haystack: &[char], needle: &[char], start: usize, match_case: bool) -> bool {
+    start + needle.len() <= haystack.len()
+        && haystack[start..start + needle.len()]
+            .iter()
+            .zip(needle)
+            .all(|(found, wanted)| char_eq(*found, *wanted, match_case))
+}
+
+/// First occurrence of `needle` whose start is at or after `from`.
+fn find_at_or_after(
+    haystack: &[char],
+    needle: &[char],
+    from: usize,
+    match_case: bool,
+) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    (from..=haystack.len() - needle.len())
+        .find(|start| matches_at(haystack, needle, *start, match_case))
+}
+
+/// Last occurrence of `needle` whose start is strictly before `before`.
+fn find_before(
+    haystack: &[char],
+    needle: &[char],
+    before: usize,
+    match_case: bool,
+) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    (0..before.min(haystack.len()))
+        .rev()
+        .find(|start| matches_at(haystack, needle, *start, match_case))
+}
+
+/// Counts non-overlapping occurrences of `needle` in `haystack`.
+fn count_matches(haystack: &str, needle: &str, match_case: bool) -> usize {
+    let needle: Vec<char> = needle.chars().collect();
+    if needle.is_empty() {
+        return 0;
+    }
+    let haystack: Vec<char> = haystack.chars().collect();
+    let mut count = 0;
+    let mut index = 0;
+    while index < haystack.len() {
+        if matches_at(&haystack, &needle, index, match_case) {
+            count += 1;
+            index += needle.len();
+        } else {
+            index += 1;
+        }
+    }
+    count
+}
+
+/// Replaces every non-overlapping occurrence; returns the text and the count.
+fn replace_all_matches(
+    source: &str,
+    needle: &str,
+    replacement: &str,
+    match_case: bool,
+) -> (String, usize) {
+    let needle: Vec<char> = needle.chars().collect();
+    if needle.is_empty() {
+        return (source.to_owned(), 0);
+    }
+    let chars: Vec<char> = source.chars().collect();
+    let mut output = String::with_capacity(source.len());
+    let mut count = 0;
+    let mut index = 0;
+    while index < chars.len() {
+        if matches_at(&chars, &needle, index, match_case) {
+            output.push_str(replacement);
+            index += needle.len();
+            count += 1;
+        } else {
+            output.push(chars[index]);
+            index += 1;
+        }
+    }
+    (output, count)
+}
+
 fn fill(template: &str, pairs: &[(&str, &str)]) -> String {
     let mut text = template.to_owned();
     for (key, value) in pairs {
         text = text.replace(&format!("{{{key}}}"), value);
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{count_matches, find_at_or_after, find_before, replace_all_matches};
+
+    #[test]
+    fn replace_all_removes_markdown_decoration() {
+        let (text, count) = replace_all_matches("**粗体** 与 **强调**", "**", "", false);
+        assert_eq!(text, "粗体 与 强调");
+        assert_eq!(count, 4);
+    }
+
+    #[test]
+    fn replace_all_respects_case_sensitivity() {
+        assert_eq!(replace_all_matches("a A a", "a", "x", true).1, 2);
+        assert_eq!(replace_all_matches("a A a", "a", "x", false).1, 3);
+    }
+
+    #[test]
+    fn replacement_keeps_unicode_char_indices() {
+        let (text, count) = replace_all_matches("价格 $5$ 与 $x$", "$", "", false);
+        assert_eq!(text, "价格 5 与 x");
+        assert_eq!(count, 4);
+    }
+
+    #[test]
+    fn search_covers_both_directions() {
+        let haystack: Vec<char> = "abcabc".chars().collect();
+        let needle: Vec<char> = "abc".chars().collect();
+        assert_eq!(find_at_or_after(&haystack, &needle, 1, true), Some(3));
+        assert_eq!(find_at_or_after(&haystack, &needle, 6, true), None);
+        assert_eq!(find_before(&haystack, &needle, 3, true), Some(0));
+        assert_eq!(find_before(&haystack, &needle, 0, true), None);
+        assert_eq!(count_matches("abcabc", "abc", true), 2);
+    }
 }

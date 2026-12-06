@@ -117,6 +117,64 @@ fn omml_roundtrip_with_normalization() {
 }
 
 #[test]
+fn omml_to_rtf_wraps_and_balances() {
+    let omml = convert::to_omml(r"\frac{a}{b}+x^2").expect("omml");
+    let display = convert::omml_to_rtf(&omml, true).expect("rtf");
+    assert!(display.starts_with("{\\rtf1"), "{display}");
+    assert!(display.contains("\\moMathPara"), "{display}");
+    assert!(display.contains("{\\mf{"), "{display}");
+    assert!(display.contains("{\\mnum{"), "{display}");
+    assert!(display.contains("{\\msSup"), "{display}");
+    assert!(display.ends_with("\\par}"), "{display}");
+    assert_eq!(rtf_brace_balance(&display), 0, "{display}");
+
+    let inline = convert::omml_to_rtf(&omml, false).expect("rtf");
+    assert!(!inline.contains("\\moMathPara"), "{inline}");
+    assert_eq!(rtf_brace_balance(&inline), 0, "{inline}");
+}
+
+#[test]
+fn omml_to_rtf_matrix_keeps_structure() {
+    let omml = convert::to_omml(r"\begin{vmatrix}1&0\\0&1\end{vmatrix}").expect("omml");
+    let rtf = convert::omml_to_rtf(&omml, true).expect("rtf");
+    assert!(rtf.contains("{\\md{"), "{rtf}");
+    assert!(rtf.contains("{\\mbegChr |}"), "{rtf}");
+    assert!(rtf.contains("{\\mendChr |}"), "{rtf}");
+    assert!(rtf.contains("{\\mm{"), "{rtf}");
+    assert!(rtf.contains("{\\mmr"), "{rtf}");
+    assert_eq!(rtf_brace_balance(&rtf), 0, "{rtf}");
+}
+
+#[test]
+fn omml_to_rtf_escapes_rtf_and_unicode() {
+    let omml = r"<m:oMath><m:r><m:t>a\b{c} &amp; 中</m:t></m:r></m:oMath>";
+    let rtf = convert::omml_to_rtf(omml, false).expect("rtf");
+    assert!(rtf.contains(r"a\\b\{c\} & \u20013?"), "{rtf}");
+}
+
+#[test]
+fn omml_to_rtf_rejects_unknown_element() {
+    let error = convert::omml_to_rtf("<m:oMath><m:wat/></m:oMath>", false).expect_err("must fail");
+    assert_eq!(error.code, "E306");
+}
+
+fn rtf_brace_balance(rtf: &str) -> i32 {
+    let mut depth = 0;
+    let mut characters = rtf.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '\\' => {
+                characters.next();
+            }
+            '{' => depth += 1,
+            '}' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth
+}
+
+#[test]
 fn shapes_nonempty_and_bbox() {
     let renderer = Renderer::new().expect("font");
     let origin = egui::Pos2::new(12.0, 24.0);
